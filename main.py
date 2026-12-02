@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import re
@@ -6,9 +7,11 @@ import threading
 import firebase_admin
 from firebase_admin import credentials, firestore
 from flask import Flask
+from openpyxl import Workbook, load_workbook
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     ReplyKeyboardMarkup,
     Update,
 )
@@ -58,7 +61,8 @@ state_doc_ref = fs_db.collection("telegram_bot_state").document("main_state")
 def default_state():
     return {
         "users": {},
-        "stock": 0,
+        "number_stock": 0,
+        "real_items": [],
         "price": DEFAULT_PRICE,
         "deposits": {},
         "payment_methods": {
@@ -89,7 +93,12 @@ def load_data():
 
     base = default_state()
     data.setdefault("users", {})
-    data.setdefault("stock", 0)
+    # পুরনো 'stock' ফিল্ড থাকলে সেটিকে number_stock-এ মাইগ্রেট করা
+    if "number_stock" not in data:
+        data["number_stock"] = int(data.get("stock", 0) or 0)
+    data.setdefault("real_items", [])
+    if not isinstance(data["real_items"], list):
+        data["real_items"] = []
     data.setdefault("price", DEFAULT_PRICE)
     data.setdefault("deposits", {})
     if "payment_methods" not in data or not data["payment_methods"]:
@@ -105,6 +114,10 @@ def save_data(data):
 
 
 db = load_data()
+
+
+def get_total_stock() -> int:
+    return int(db.get("number_stock", 0) or 0) + len(db.get("real_items", []))
 
 
 def ensure_user(user):
@@ -149,23 +162,95 @@ def admin_panel_keyboard():
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("➕ Add Meta AI", callback_data="adm_add_stock"),
-                InlineKeyboardButton("📦 Set Stock", callback_data="adm_set_stock"),
-            ],
-            [
+                InlineKeyboardButton("➕ Add Meta AI", callback_data="adm_meta_menu"),
                 InlineKeyboardButton("💲 Set Price", callback_data="adm_set_price"),
+            ],
+            [
                 InlineKeyboardButton("💰 Add/Cut Balance", callback_data="adm_balance"),
-            ],
-            [
                 InlineKeyboardButton("💳 Add Pay Method", callback_data="adm_add_pm"),
-                InlineKeyboardButton("🗑️ Del Pay Method", callback_data="adm_del_pm"),
             ],
             [
+                InlineKeyboardButton("🗑️ Del Pay Method", callback_data="adm_del_pm"),
                 InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
+            ],
+            [
                 InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast"),
             ],
         ]
     )
+
+
+def meta_stock_options_keyboard():
+    num_cnt = int(db.get("number_stock", 0) or 0)
+    real_cnt = len(db.get("real_items", []))
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"🔢 Number Add ({num_cnt})", callback_data="adm_add_num_stock"
+                ),
+                InlineKeyboardButton(
+                    f"📄 Real Excel Add ({real_cnt})", callback_data="adm_add_real_excel"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    f"✂️ Cut Real Account ({real_cnt})", callback_data="adm_cut_real"
+                ),
+                InlineKeyboardButton(
+                    f"✂️ Cut Number Stock ({num_cnt})", callback_data="adm_cut_num"
+                ),
+            ],
+            [InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")],
+        ]
+    )
+
+
+def parse_uploaded_table(file_bytes: bytes, filename: str) -> list[list[str]]:
+    lower_name = (filename or "").lower()
+    rows_out: list[list[str]] = []
+
+    if lower_name.endswith(".csv"):
+        text_content = file_bytes.decode("utf-8-sig", errors="ignore")
+        for line in text_content.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            parts = [cell.strip() for cell in clean.split(",")]
+            if any(parts):
+                rows_out.append(parts)
+        return rows_out
+
+    wb = load_workbook(filename=io.BytesIO(file_bytes), read_only=True, data_only=True)
+    ws = wb.active
+    for row in ws.iter_rows(values_only=True):
+        if row is None:
+            continue
+        cells = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
+        if cells:
+            rows_out.append(cells)
+    wb.close()
+    return rows_out
+
+
+def build_purchased_excel(items: list, buyer_uid: str) -> io.BytesIO:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Meta AI Accounts"
+    ws.append(["SL", "Meta AI Account"])
+
+    for idx, entry in enumerate(items, start=1):
+        if isinstance(entry, list):
+            val = " | ".join(str(x) for x in entry)
+        else:
+            val = str(entry)
+        ws.append([idx, val])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    buf.name = f"Meta_AI_{buyer_uid}_{len(items)}pcs.xlsx"
+    return buf
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -188,15 +273,85 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u_data["temp_data"] = {}
     save_data(db)
 
+    num_cnt = int(db.get("number_stock", 0) or 0)
+    real_cnt = len(db.get("real_items", []))
+    total_cnt = num_cnt + real_cnt
     methods_list = ", ".join(db["payment_methods"].keys()) or "None"
+
     await update.message.reply_text(
         f"🛠️ *Admin Control Panel*\n\n"
-        f"📦 Current Stock: *{db['stock']} pcs*\n"
+        f"📦 Total Stock: *{total_cnt} pcs* (Real: {real_cnt} | Number: {num_cnt})\n"
         f"💲 Current Price: *{db['price']:.1f} Tk/pcs*\n"
         f"💳 Payment Methods: *{methods_list}*\n"
         f"👥 Total Users: *{len(db['users'])}*",
         parse_mode="Markdown",
         reply_markup=admin_panel_keyboard(),
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    u_data = ensure_user(user)
+    state = u_data.get("state")
+
+    if user.id == ADMIN_ID and state == "adm_await_excel":
+        doc = update.message.document
+        if not doc:
+            return
+        fname = doc.file_name or "accounts.xlsx"
+        if not fname.lower().endswith((".xlsx", ".csv")):
+            await update.message.reply_text(
+                "❌ অনুগ্রহ করে `.xlsx` অথবা `.csv` ফাইল আপলোড করুন।",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        tg_file = await doc.get_file()
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
+        try:
+            parsed_rows = parse_uploaded_table(raw_bytes, fname)
+        except Exception:
+            await update.message.reply_text(
+                "❌ ফাইলটি পড়া যায়নি। সঠিক `.xlsx` ফাইল আপলোড করুন অথবা `❌ Cancel` চাপুন।",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        if not parsed_rows:
+            await update.message.reply_text(
+                "❌ আপলোড করা ফাইলে কোনো ডেটা পাওয়া যায়নি। অন্য ফাইল দিন বা `❌ Cancel` চাপুন।",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        # প্রথম সারিতে হেডার থাকলে (যেমন 'Account' বা 'Meta AI') তা বাদ দেওয়া
+        first_cell = str(parsed_rows[0][0]).strip().lower()
+        if len(parsed_rows) > 1 and first_cell in ("account", "accounts", "meta ai", "number", "data", "id"):
+            parsed_rows = parsed_rows[1:]
+
+        if not parsed_rows:
+            await update.message.reply_text(
+                "❌ ফাইলে কোনো অ্যাকাউন্ট ডেটা পাওয়া যায়নি।",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        formatted_items = [" | ".join(r) for r in parsed_rows]
+        db["real_items"].extend(formatted_items)
+        u_data["state"] = None
+        save_data(db)
+
+        await update.message.reply_text(
+            f"✅ এক্সেল ফাইল থেকে *{len(formatted_items)} টি* Real Meta AI অ্যাকাউন্ট যুক্ত হয়েছে!\n"
+            f"📦 মোট স্টক এখন: *{get_total_stock()} pcs* (Real: {len(db['real_items'])} | Number: {db['number_stock']})",
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(user.id),
+        )
+        return
+
+    await update.message.reply_text(
+        "নিচের মেনু থেকে প্রয়োজনীয় বাটন বেছে নিন:",
+        reply_markup=main_menu_keyboard(user.id),
     )
 
 
@@ -225,9 +380,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state = u_data.get("state")
 
-    # --- অ্যাডমিন ইনপুট স্টেটসমূহ ---
+    # --- অ্যাডমিন স্টেটসমূহ ---
     if user.id == ADMIN_ID and state:
-        if state == "adm_add_stock":
+        if state == "adm_add_num_stock":
             try:
                 add_qty = int(text)
                 if add_qty <= 0:
@@ -238,32 +393,68 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=cancel_reply_keyboard(),
                 )
                 return
-            db["stock"] += add_qty
+            db["number_stock"] = int(db.get("number_stock", 0) or 0) + add_qty
             u_data["state"] = None
             save_data(db)
             await update.message.reply_text(
-                f"✅ {add_qty} pcs Meta AI যুক্ত হয়েছে! মোট স্টক এখন: *{db['stock']} pcs*",
+                f"✅ {add_qty} pcs Number Stock যুক্ত হয়েছে!\n"
+                f"📦 মোট স্টক এখন: *{get_total_stock()} pcs* (Real: {len(db['real_items'])} | Number: {db['number_stock']})",
                 parse_mode="Markdown",
                 reply_markup=main_menu_keyboard(user.id),
             )
             return
 
-        if state == "adm_set_stock":
+        if state == "adm_await_excel":
+            await update.message.reply_text(
+                "📄 অনুগ্রহ করে একটি `.xlsx` অথবা `.csv` ফাইল আপলোড করুন (বা বাতিল করতে `❌ Cancel` চাপুন)।",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        if state == "adm_cut_real":
             try:
-                qty = int(text)
-                if qty < 0:
+                cut_qty = int(text)
+                if cut_qty <= 0:
                     raise ValueError
             except ValueError:
                 await update.message.reply_text(
-                    "❌ ০ বা তার বেশি সংখ্যা লিখুন:",
+                    "❌ কমানোর জন্য সঠিক ধনাত্মক সংখ্যা লিখুন:",
                     reply_markup=cancel_reply_keyboard(),
                 )
                 return
-            db["stock"] = qty
+            real_list = db.get("real_items", [])
+            actual_cut = min(cut_qty, len(real_list))
+            if actual_cut > 0:
+                db["real_items"] = real_list[:-actual_cut]
             u_data["state"] = None
             save_data(db)
             await update.message.reply_text(
-                f"✅ Meta AI স্টক সেট করা হয়েছে: *{db['stock']} pcs*",
+                f"✂️ Real Account স্টক থেকে *{actual_cut} pcs* কাটা হয়েছে।\n"
+                f"📦 অবশিষ্ট Real Stock: *{len(db['real_items'])} pcs* | মোট স্টক: *{get_total_stock()} pcs*",
+                parse_mode="Markdown",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
+
+        if state == "adm_cut_num":
+            try:
+                cut_qty = int(text)
+                if cut_qty <= 0:
+                    raise ValueError
+            except ValueError:
+                await update.message.reply_text(
+                    "❌ কমানোর জন্য সঠিক ধনাত্মক সংখ্যা লিখুন:",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+            cur_num = int(db.get("number_stock", 0) or 0)
+            actual_cut = min(cut_qty, cur_num)
+            db["number_stock"] = max(0, cur_num - cut_qty)
+            u_data["state"] = None
+            save_data(db)
+            await update.message.reply_text(
+                f"✂️ Number Stock থেকে *{actual_cut} pcs* কাটা হয়েছে।\n"
+                f"📦 অবশিষ্ট Number Stock: *{db['number_stock']} pcs* | মোট স্টক: *{get_total_stock()} pcs*",
                 parse_mode="Markdown",
                 reply_markup=main_menu_keyboard(user.id),
             )
@@ -427,6 +618,86 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    # --- ইউজার কেনার পরিমাণ স্টেট ---
+    if state == "awaiting_buy_qty":
+        try:
+            qty = int(text)
+            if qty <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(
+                "❌ কয়টি Meta AI নিতে চান তা সঠিক সংখ্যায় লিখুন (যেমন: 5):",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        total_stock = get_total_stock()
+        if total_stock <= 0:
+            u_data["state"] = None
+            save_data(db)
+            await update.message.reply_text(
+                "⚠️ Premium Products is currently unavailable!",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
+
+        if qty > total_stock:
+            await update.message.reply_text(
+                f"❌ স্টকে মাত্র *{total_stock} pcs* এভেলেবেল আছে। এর কম বা সমান সংখ্যা লিখুন:",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        unit_price = float(db.get("price", DEFAULT_PRICE) or DEFAULT_PRICE)
+        total_cost = qty * unit_price
+        cur_balance = float(u_data.get("balance", 0.0) or 0.0)
+
+        if cur_balance < total_cost:
+            await update.message.reply_text(
+                f"❌ আপনার পর্যাপ্ত ব্যালেন্স নেই!\n"
+                f"▪️ প্রয়োজন: *{total_cost:.1f} Tk* ({qty} × {unit_price:.1f} Tk)\n"
+                f"▪️ আপনার ব্যালেন্স: *{cur_balance:.1f} Tk*\n"
+                f"অন্য সংখ্যা লিখুন অথবা `❌ Cancel` চাপুন।",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        # Real items থেকে নেওয়া ও Number stock থেকে নেওয়া
+        real_list = db.get("real_items", [])
+        taken_real = []
+        if len(real_list) > 0:
+            take_r = min(qty, len(real_list))
+            taken_real = real_list[:take_r]
+            db["real_items"] = real_list[take_r:]
+
+        rem_needed = qty - len(taken_real)
+        if rem_needed > 0:
+            db["number_stock"] = max(0, int(db.get("number_stock", 0) or 0) - rem_needed)
+
+        u_data["balance"] = cur_balance - total_cost
+        u_data["purchased"] = int(u_data.get("purchased", 0) or 0) + qty
+        u_data["state"] = None
+        save_data(db)
+
+        await update.message.reply_text(
+            f"✅ *{qty} pcs Meta AI* কেনা সফল হয়েছে!\n"
+            f"💸 কাটা হয়েছে: *{total_cost:.1f} Tk*\n"
+            f"💰 অবশিষ্ট ব্যালেন্স: *{u_data['balance']:.1f} Tk*\n"
+            f"📦 অবশিষ্ট স্টক: *{get_total_stock()} pcs*",
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(user.id),
+        )
+
+        if taken_real:
+            excel_stream = build_purchased_excel(taken_real, uid)
+            await update.message.reply_document(
+                document=InputFile(excel_stream, filename=excel_stream.name),
+                caption=f"📄 আপনার কেনা {len(taken_real)} টি Meta AI অ্যাকাউন্টের Excel ফাইল।",
+            )
+        return
+
     # --- ইউজার ডিপোজিট স্টেটসমূহ ---
     if state == "awaiting_amount":
         method = u_data["temp_data"].get("method")
@@ -568,8 +839,8 @@ async def route_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     uid = str(user.id)
 
     if text == "Buy Meta AI":
-        stock = db.get("stock", 0)
-        price = db.get("price", DEFAULT_PRICE)
+        stock = get_total_stock()
+        price = float(db.get("price", DEFAULT_PRICE) or DEFAULT_PRICE)
         if stock <= 0:
             await update.message.reply_text(
                 "⚠️ Premium Products is currently unavailable!",
@@ -582,7 +853,7 @@ async def route_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 [
                     InlineKeyboardButton(
                         f"🛒 Number Meta Ai ({price}Tk*{stock}pcs)",
-                        callback_data="buy_meta_1",
+                        callback_data="buy_meta_ask_qty",
                     )
                 ],
                 [InlineKeyboardButton("❌ Close", callback_data="close_msg")],
@@ -679,6 +950,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data == "buy_meta_ask_qty":
+        stock = get_total_stock()
+        price = float(db.get("price", DEFAULT_PRICE) or DEFAULT_PRICE)
+        if stock <= 0:
+            await query.message.reply_text("⚠️ Premium Products is currently unavailable!")
+            return
+        u_data["state"] = "awaiting_buy_qty"
+        save_data(db)
+        await query.message.reply_text(
+            f"🛒 কয়টি Meta AI নিতে চান তা সংখ্যায় লিখুন (Available: *{stock} pcs*, Price: *{price:.1f} Tk/pcs*):",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
+        )
+        return
+
     if data.startswith("pay_method:"):
         method = data.split(":", 1)[1]
         pm = db["payment_methods"].get(method)
@@ -720,30 +1006,66 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=cancel_reply_keyboard(),
         )
 
-    elif data == "buy_meta_1":
-        stock = db.get("stock", 0)
-        price = db.get("price", DEFAULT_PRICE)
-        if stock <= 0:
-            await query.message.reply_text("⚠️ Premium Products is currently unavailable!")
+    # --- অ্যাডমিন Meta AI Add / Cut মেনু ---
+    elif data == "adm_meta_menu":
+        if user.id != ADMIN_ID:
+            await query.answer("শুধুমাত্র অ্যাডমিন ব্যবহার করতে পারবেন।", show_alert=True)
             return
-        if u_data["balance"] < price:
-            await query.message.reply_text(
-                f"❌ আপনার পর্যাপ্ত ব্যালেন্স নেই। প্রয়োজন {price:.1f} Tk, বর্তমান ব্যালেন্স {u_data['balance']:.1f} Tk।"
-            )
-            return
+        num_cnt = int(db.get("number_stock", 0) or 0)
+        real_cnt = len(db.get("real_items", []))
+        await query.message.reply_text(
+            f"📦 *Meta AI Stock Management*\n\n"
+            f"📄 Real Accounts Stock: *{real_cnt} pcs*\n"
+            f"🔢 Number Stock: *{num_cnt} pcs*\n"
+            f"📊 Total Available: *{real_cnt + num_cnt} pcs*\n\n"
+            f"নিচের অপশন থেকে বেছে নিন:",
+            parse_mode="Markdown",
+            reply_markup=meta_stock_options_keyboard(),
+        )
 
-        u_data["balance"] -= price
-        u_data["purchased"] += 1
-        db["stock"] = stock - 1
+    elif data == "adm_add_num_stock":
+        if user.id != ADMIN_ID:
+            return
+        u_data["state"] = "adm_add_num_stock"
         save_data(db)
         await query.message.reply_text(
-            f"✅ ১ পিস Meta AI কেনা সফল হয়েছে! অবশিষ্ট ব্যালেন্স: {u_data['balance']:.1f} Tk।",
-            reply_markup=main_menu_keyboard(user.id),
+            "🔢 কত পিস Meta AI সংখ্যা দিয়ে যুক্ত করতে চান তা লিখুন (যেমন: 1000):",
+            reply_markup=cancel_reply_keyboard(),
+        )
+
+    elif data == "adm_add_real_excel":
+        if user.id != ADMIN_ID:
+            return
+        u_data["state"] = "adm_await_excel"
+        save_data(db)
+        await query.message.reply_text(
+            "📄 Real Meta AI অ্যাকাউন্টের `.xlsx` (বা `.csv`) ফাইলটি এখন আপলোড করুন। ফাইলে যতগুলো আইটেম থাকবে ততগুলো স্টকে যুক্ত হবে।",
+            reply_markup=cancel_reply_keyboard(),
+        )
+
+    elif data == "adm_cut_real":
+        if user.id != ADMIN_ID:
+            return
+        u_data["state"] = "adm_cut_real"
+        save_data(db)
+        await query.message.reply_text(
+            f"✂️ Real Account স্টক থেকে কয়টি কাট করতে চান তা সংখ্যায় লিখুন (বর্তমান Real Stock: *{len(db.get('real_items', []))} pcs*):",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
+        )
+
+    elif data == "adm_cut_num":
+        if user.id != ADMIN_ID:
+            return
+        u_data["state"] = "adm_cut_num"
+        save_data(db)
+        await query.message.reply_text(
+            f"✂️ Number Stock থেকে কয়টি কাট করতে চান তা সংখ্যায় লিখুন (বর্তমান Number Stock: *{db.get('number_stock', 0)} pcs*):",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
         )
 
     elif data in (
-        "adm_add_stock",
-        "adm_set_stock",
         "adm_set_price",
         "adm_balance",
         "adm_add_pm",
@@ -755,23 +1077,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("শুধুমাত্র অ্যাডমিন ব্যবহার করতে পারবেন।", show_alert=True)
             return
 
-        if data == "adm_add_stock":
-            u_data["state"] = "adm_add_stock"
-            save_data(db)
-            await query.message.reply_text(
-                "➕ কত পিস Meta AI যুক্ত করতে চান তা সংখ্যায় লিখুন (যেমন: 1000):",
-                reply_markup=cancel_reply_keyboard(),
-            )
-
-        elif data == "adm_set_stock":
-            u_data["state"] = "adm_set_stock"
-            save_data(db)
-            await query.message.reply_text(
-                "📦 নতুন মোট স্টক সংখ্যা লিখুন (যেমন: 500):",
-                reply_markup=cancel_reply_keyboard(),
-            )
-
-        elif data == "adm_set_price":
+        if data == "adm_set_price":
             u_data["state"] = "adm_set_price"
             save_data(db)
             await query.message.reply_text(
@@ -815,10 +1121,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data == "adm_stats":
             total_bal = sum(u.get("balance", 0.0) for u in db["users"].values())
+            num_cnt = int(db.get("number_stock", 0) or 0)
+            real_cnt = len(db.get("real_items", []))
             await query.message.reply_text(
                 f"📊 *Bot Statistics*\n\n"
                 f"👥 Total Users: *{len(db['users'])}*\n"
-                f"📦 Available Stock: *{db['stock']} pcs*\n"
+                f"📦 Total Stock: *{num_cnt + real_cnt} pcs* (Real: {real_cnt} | Number: {num_cnt})\n"
                 f"💲 Price: *{db['price']:.1f} Tk*\n"
                 f"💰 Total User Balance: *{total_bal:.1f} Tk*",
                 parse_mode="Markdown",
@@ -906,6 +1214,7 @@ def main():
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling(drop_pending_updates=True)
 
