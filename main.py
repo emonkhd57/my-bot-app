@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import threading
@@ -372,6 +373,9 @@ def run_web():
 
 
 def main():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     threading.Thread(target=run_web, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
@@ -383,3 +387,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
