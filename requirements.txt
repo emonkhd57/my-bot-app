@@ -1,5 +1,2 @@
-requests
-firebase-admin
-pyotp
-python-telegram-bot[job-queue]
-openpyxl
+python-telegram-bot==21.6
+flask==3.0.3
