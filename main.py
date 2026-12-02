@@ -3,6 +3,8 @@ import json
 import os
 import re
 import threading
+import firebase_admin
+from firebase_admin import credentials, firestore
 from flask import Flask
 from telegram import (
     InlineKeyboardButton,
@@ -25,11 +27,9 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "123456789"))
 BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "01XXXXXXXXX")
 NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "01XXXXXXXXX")
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "help100k").lstrip("@")
+FIREBASE_JSON = os.environ.get("FIREBASE_JSON", "")
 
 DEFAULT_PRICE = 1.0
-DATA_FILE = "bot_data.json"
-
-# ট্রানজেকশন আইডি প্যাটার্ন (৮-৩০ অক্ষর, ইংরেজি অক্ষর ও সংখ্যা থাকতে হবে)
 TRX_PATTERN = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]{8,30}$")
 
 MENU_BUTTONS = {
@@ -41,21 +41,27 @@ MENU_BUTTONS = {
 }
 
 
-def load_data():
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    else:
-        data = {}
+def init_firestore():
+    if not firebase_admin._apps:
+        if not FIREBASE_JSON:
+            raise RuntimeError("FIREBASE_JSON environment variable is missing!")
+        cred_dict = json.loads(FIREBASE_JSON)
+        cred = credentials.Certificate(cred_dict)
+        firebase_admin.initialize_app(cred)
+    return firestore.client()
 
-    data.setdefault("users", {})
-    data.setdefault("stock", 0)
-    data.setdefault("price", DEFAULT_PRICE)
-    data.setdefault("deposits", {})
 
-    # ডিফল্ট পেমেন্ট মেথড (অ্যাডমিন প্যানেল থেকে আরও যোগ/ডিলিট করা যাবে)
-    if "payment_methods" not in data or not data["payment_methods"]:
-        data["payment_methods"] = {
+fs_db = init_firestore()
+state_doc_ref = fs_db.collection("telegram_bot_state").document("main_state")
+
+
+def default_state():
+    return {
+        "users": {},
+        "stock": 0,
+        "price": DEFAULT_PRICE,
+        "deposits": {},
+        "payment_methods": {
             "Bkash": {
                 "address": BKASH_NUMBER,
                 "min": 100.0,
@@ -70,13 +76,32 @@ def load_data():
                 "unit": "TK",
                 "rate": 1.0,
             },
-        }
+        },
+    }
+
+
+def load_data():
+    snap = state_doc_ref.get()
+    if snap.exists:
+        data = snap.to_dict() or {}
+    else:
+        data = {}
+
+    base = default_state()
+    data.setdefault("users", {})
+    data.setdefault("stock", 0)
+    data.setdefault("price", DEFAULT_PRICE)
+    data.setdefault("deposits", {})
+    if "payment_methods" not in data or not data["payment_methods"]:
+        data["payment_methods"] = base["payment_methods"]
+
+    if not snap.exists:
+        state_doc_ref.set(data)
     return data
 
 
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    state_doc_ref.set(data)
 
 
 db = load_data()
@@ -118,12 +143,6 @@ def main_menu_keyboard(user_id: int):
 
 def cancel_reply_keyboard():
     return ReplyKeyboardMarkup([["❌ Cancel"]], resize_keyboard=True)
-
-
-def inline_cancel_keyboard():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]
-    )
 
 
 def admin_panel_keyboard():
@@ -187,7 +206,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = str(user.id)
     text = (update.message.text or "").strip()
 
-    # ১. যেকোনো সময় Cancel চাপলে বা মেইন মেনু বাটন চাপলে স্টেট রিসেট হবে
     if text in ("❌ Cancel", "Cancel", "/cancel"):
         u_data["state"] = None
         u_data["temp_data"] = {}
@@ -207,7 +225,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state = u_data.get("state")
 
-    # ২. অ্যাডমিন ইনপুট স্টেটসমূহ
+    # --- অ্যাডমিন ইনপুট স্টেটসমূহ ---
     if user.id == ADMIN_ID and state:
         if state == "adm_add_stock":
             try:
@@ -317,7 +335,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             return
 
-        # নতুন পেমেন্ট মেথড যোগ করা (ধাপ ১: নাম, ধাপ ২: নম্বর/আইডি, ধাপ ৩: রেট ও লিমিট)
         if state == "adm_pm_name":
             if len(text) < 2 or len(text) > 25:
                 await update.message.reply_text(
@@ -341,7 +358,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             u_data["state"] = "adm_pm_config"
             save_data(db)
             await update.message.reply_text(
-                "⚙️ নিচের ফরম্যাটে लिखুন: `Unit Min Max Rate`\n\n"
+                "⚙️ নিচের ফরম্যাটে লিখুন: `Unit Min Max Rate`\n\n"
                 "• টাকার মেথড হলে: `TK 100 10000 1`\n"
                 "• USDT/Binance হলে (ধরুন 1 USDT = 125 TK): `USDT 1 500 125`",
                 parse_mode="Markdown",
@@ -410,7 +427,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # ৩. ইউজার ডিপোজিট স্টেটসমূহ
+    # --- ইউজার ডিপোজিট স্টেটসমূহ ---
     if state == "awaiting_amount":
         method = u_data["temp_data"].get("method")
         pm = db["payment_methods"].get(method)
@@ -540,7 +557,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # অজানা টেক্সট লিখলে মেইন মেনু দেখানো
     await update.message.reply_text(
         "নিচের মেনু বাটন থেকে একটি অপশন বেছে নিন:",
         reply_markup=main_menu_keyboard(user.id),
@@ -585,7 +601,6 @@ async def route_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             )
             return
 
-        # প্রতি সারিতে ২টি করে পেমেন্ট মেথড বাটন সাজানো
         rows = []
         for i in range(0, len(methods), 2):
             row = [
@@ -726,7 +741,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_menu_keyboard(user.id),
         )
 
-    # --- অ্যাডমিন প্যানেল বাটনসমূহ ---
     elif data in (
         "adm_add_stock",
         "adm_set_stock",
@@ -829,7 +843,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await query.edit_message_text("⚠️ মেথডটি পাওয়া যায়নি।")
 
-    # --- ডিপোজিট Approve / Reject ---
     elif data.startswith("adm_app:") or data.startswith("adm_rej:"):
         if user.id != ADMIN_ID:
             await query.answer("শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True)
@@ -871,7 +884,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 
-# --- Render Free Web Service Alive রাখার জন্য ছোট Flask সার্ভার ---
 web_app = Flask(__name__)
 
 
