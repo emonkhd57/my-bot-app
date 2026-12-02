@@ -852,7 +852,7 @@ async def route_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             [
                 [
                     InlineKeyboardButton(
-                        f"🛒 Number Meta Ai ({price}Tk*{stock}pcs)",
+                        f"🛒 Number Meta Ai 2fa ({price}Tk*{stock}pcs)",
                         callback_data="buy_meta_ask_qty",
                     )
                 ],
