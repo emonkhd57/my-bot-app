@@ -19,19 +19,26 @@ from telegram.ext import (
     filters,
 )
 
-# --- কনফিগারেশন (Render Environment Variables থেকে নেওয়া হবে) ---
+# --- কনফিগারেশন ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "123456789"))
-BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "01939404216")
-NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "01939404216")
+BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "01XXXXXXXXX")
+NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "01XXXXXXXXX")
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "help100k").lstrip("@")
 
-MIN_DEPOSIT = 100.0
-MAX_DEPOSIT = 10000.0
 DEFAULT_PRICE = 1.0
-
 DATA_FILE = "bot_data.json"
-TRX_PATTERN = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]{8,20}$")
+
+# ট্রানজেকশন আইডি প্যাটার্ন (৮-৩০ অক্ষর, ইংরেজি অক্ষর ও সংখ্যা থাকতে হবে)
+TRX_PATTERN = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]{8,30}$")
+
+MENU_BUTTONS = {
+    "Buy Meta AI",
+    "Add Money",
+    "Profile",
+    "Help",
+    "Admin Panel",
+}
 
 
 def load_data():
@@ -40,10 +47,30 @@ def load_data():
             data = json.load(f)
     else:
         data = {}
+
     data.setdefault("users", {})
     data.setdefault("stock", 0)
     data.setdefault("price", DEFAULT_PRICE)
     data.setdefault("deposits", {})
+
+    # ডিফল্ট পেমেন্ট মেথড (অ্যাডমিন প্যানেল থেকে আরও যোগ/ডিলিট করা যাবে)
+    if "payment_methods" not in data or not data["payment_methods"]:
+        data["payment_methods"] = {
+            "Bkash": {
+                "address": BKASH_NUMBER,
+                "min": 100.0,
+                "max": 10000.0,
+                "unit": "TK",
+                "rate": 1.0,
+            },
+            "Nagad": {
+                "address": NAGAD_NUMBER,
+                "min": 100.0,
+                "max": 10000.0,
+                "unit": "TK",
+                "rate": 1.0,
+            },
+        }
     return data
 
 
@@ -89,6 +116,16 @@ def main_menu_keyboard(user_id: int):
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
+def cancel_reply_keyboard():
+    return ReplyKeyboardMarkup([["❌ Cancel"]], resize_keyboard=True)
+
+
+def inline_cancel_keyboard():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]
+    )
+
+
 def admin_panel_keyboard():
     return InlineKeyboardMarkup(
         [
@@ -101,6 +138,10 @@ def admin_panel_keyboard():
                 InlineKeyboardButton("💰 Add/Cut Balance", callback_data="adm_balance"),
             ],
             [
+                InlineKeyboardButton("💳 Add Pay Method", callback_data="adm_add_pm"),
+                InlineKeyboardButton("🗑️ Del Pay Method", callback_data="adm_del_pm"),
+            ],
+            [
                 InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
                 InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast"),
             ],
@@ -110,7 +151,10 @@ def admin_panel_keyboard():
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    ensure_user(user)
+    u_data = ensure_user(user)
+    u_data["state"] = None
+    u_data["temp_data"] = {}
+    save_data(db)
     await update.message.reply_text(
         "স্বাগতম! নিচের মেনু থেকে আপনার প্রয়োজনীয় অপশন বেছে নিন।",
         reply_markup=main_menu_keyboard(user.id),
@@ -120,11 +164,17 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    ensure_user(update.effective_user)
+    u_data = ensure_user(update.effective_user)
+    u_data["state"] = None
+    u_data["temp_data"] = {}
+    save_data(db)
+
+    methods_list = ", ".join(db["payment_methods"].keys()) or "None"
     await update.message.reply_text(
         f"🛠️ *Admin Control Panel*\n\n"
         f"📦 Current Stock: *{db['stock']} pcs*\n"
         f"💲 Current Price: *{db['price']:.1f} Tk/pcs*\n"
+        f"💳 Payment Methods: *{methods_list}*\n"
         f"👥 Total Users: *{len(db['users'])}*",
         parse_mode="Markdown",
         reply_markup=admin_panel_keyboard(),
@@ -136,9 +186,28 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u_data = ensure_user(user)
     uid = str(user.id)
     text = (update.message.text or "").strip()
+
+    # ১. যেকোনো সময় Cancel চাপলে বা মেইন মেনু বাটন চাপলে স্টেট রিসেট হবে
+    if text in ("❌ Cancel", "Cancel", "/cancel"):
+        u_data["state"] = None
+        u_data["temp_data"] = {}
+        save_data(db)
+        await update.message.reply_text(
+            "❌ বাতিল করা হয়েছে। মেইন মেনুতে ফিরে এসেছেন।",
+            reply_markup=main_menu_keyboard(user.id),
+        )
+        return
+
+    if text in MENU_BUTTONS:
+        u_data["state"] = None
+        u_data["temp_data"] = {}
+        save_data(db)
+        await route_menu_button(update, context, text, u_data)
+        return
+
     state = u_data.get("state")
 
-    # --- অ্যাডমিন স্টেটসমূহ ---
+    # ২. অ্যাডমিন ইনপুট স্টেটসমূহ
     if user.id == ADMIN_ID and state:
         if state == "adm_add_stock":
             try:
@@ -146,7 +215,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if add_qty <= 0:
                     raise ValueError
             except ValueError:
-                await update.message.reply_text("❌ সঠিক ধনাত্মক সংখ্যা লিখুন (যেমন: 1000):")
+                await update.message.reply_text(
+                    "❌ সঠিক ধনাত্মক সংখ্যা লিখুন (যেমন: 1000):",
+                    reply_markup=cancel_reply_keyboard(),
+                )
                 return
             db["stock"] += add_qty
             u_data["state"] = None
@@ -164,7 +236,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if qty < 0:
                     raise ValueError
             except ValueError:
-                await update.message.reply_text("❌ ০ বা তার বেশি সংখ্যা লিখুন:")
+                await update.message.reply_text(
+                    "❌ ০ বা তার বেশি সংখ্যা লিখুন:",
+                    reply_markup=cancel_reply_keyboard(),
+                )
                 return
             db["stock"] = qty
             u_data["state"] = None
@@ -182,7 +257,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if price <= 0:
                     raise ValueError
             except ValueError:
-                await update.message.reply_text("❌ সঠিক দাম লিখুন (যেমন: 1.5):")
+                await update.message.reply_text(
+                    "❌ সঠিক দাম লিখুন (যেমন: 1.5):",
+                    reply_markup=cancel_reply_keyboard(),
+                )
                 return
             db["price"] = price
             u_data["state"] = None
@@ -200,16 +278,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(
                     "❌ ফরম্যাট ভুল। লিখুন: `UserID Amount`\nউদাহরণ: `7344393436 100` অথবা `7344393436 -50`",
                     parse_mode="Markdown",
+                    reply_markup=cancel_reply_keyboard(),
                 )
                 return
             target_uid, amt_str = parts[0], parts[1]
             if target_uid not in db["users"]:
-                await update.message.reply_text("❌ এই User ID পাওয়া যায়নি।")
+                await update.message.reply_text(
+                    "❌ এই User ID পাওয়া যায়নি।",
+                    reply_markup=cancel_reply_keyboard(),
+                )
                 return
             try:
                 amt = float(amt_str)
             except ValueError:
-                await update.message.reply_text("❌ টাকার পরিমাণ সঠিক সংখ্যায় লিখুন।")
+                await update.message.reply_text(
+                    "❌ টাকার পরিমাণ সঠিক সংখ্যায় লিখুন।",
+                    reply_markup=cancel_reply_keyboard(),
+                )
                 return
 
             target_user = db["users"][target_uid]
@@ -232,6 +317,83 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             return
 
+        # নতুন পেমেন্ট মেথড যোগ করা (ধাপ ১: নাম, ধাপ ২: নম্বর/আইডি, ধাপ ৩: রেট ও লিমিট)
+        if state == "adm_pm_name":
+            if len(text) < 2 or len(text) > 25:
+                await update.message.reply_text(
+                    "❌ মেথডের নাম ২ থেকে ২৫ অক্ষরের মধ্যে দিন (যেমন: `Binance Pay` বা `USDT`):",
+                    parse_mode="Markdown",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+            u_data["temp_data"] = {"pm_name": text}
+            u_data["state"] = "adm_pm_address"
+            save_data(db)
+            await update.message.reply_text(
+                f"🏷️ *{text}*-এর নম্বর / Binance ID / Wallet Address লিখুন:",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        if state == "adm_pm_address":
+            u_data["temp_data"]["pm_address"] = text
+            u_data["state"] = "adm_pm_config"
+            save_data(db)
+            await update.message.reply_text(
+                "⚙️ নিচের ফরম্যাটে लिखুন: `Unit Min Max Rate`\n\n"
+                "• টাকার মেথড হলে: `TK 100 10000 1`\n"
+                "• USDT/Binance হলে (ধরুন 1 USDT = 125 TK): `USDT 1 500 125`",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        if state == "adm_pm_config":
+            parts = text.split()
+            if len(parts) != 4:
+                await update.message.reply_text(
+                    "❌ সঠিক ফরম্যাটে ৪টি তথ্য দিন। উদাহরণ:\n`USDT 1 500 125` অথবা `TK 100 10000 1`",
+                    parse_mode="Markdown",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+            unit = parts[0].upper()
+            try:
+                min_amt = float(parts[1])
+                max_amt = float(parts[2])
+                rate = float(parts[3])
+                if min_amt <= 0 or max_amt < min_amt or rate <= 0:
+                    raise ValueError
+            except ValueError:
+                await update.message.reply_text(
+                    "❌ Min, Max এবং Rate অবশ্যই সঠিক ধনাত্মক সংখ্যা হতে হবে।",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+
+            pm_name = u_data["temp_data"]["pm_name"]
+            pm_addr = u_data["temp_data"]["pm_address"]
+            db["payment_methods"][pm_name] = {
+                "address": pm_addr,
+                "min": min_amt,
+                "max": max_amt,
+                "unit": unit,
+                "rate": rate,
+            }
+            u_data["state"] = None
+            u_data["temp_data"] = {}
+            save_data(db)
+            await update.message.reply_text(
+                f"✅ নতুন পেমেন্ট মেথড *{pm_name}* যুক্ত হয়েছে!\n"
+                f"▪️ Address: `{pm_addr}`\n"
+                f"▪️ Limit: {min_amt} - {max_amt} {unit}\n"
+                f"▪️ Rate: 1 {unit} = {rate} TK",
+                parse_mode="Markdown",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
+
         if state == "adm_broadcast":
             u_data["state"] = None
             save_data(db)
@@ -248,39 +410,54 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # --- ইউজার ডিপোজিট স্টেটসমূহ ---
+    # ৩. ইউজার ডিপোজিট স্টেটসমূহ
     if state == "awaiting_amount":
-        try:
-            amount = float(text)
-        except ValueError:
-            await update.message.reply_text("❌ সঠিক সংখ্যায় টাকার পরিমাণ লিখুন (যেমন: 100):")
-            return
-
-        if amount < MIN_DEPOSIT or amount > MAX_DEPOSIT:
+        method = u_data["temp_data"].get("method")
+        pm = db["payment_methods"].get(method)
+        if not pm:
+            u_data["state"] = None
+            save_data(db)
             await update.message.reply_text(
-                f"❌ ডিপোজিট সীমা {MIN_DEPOSIT} TK থেকে {MAX_DEPOSIT} TK এর মধ্যে হতে হবে। আবার পরিমাণ লিখুন:"
+                "⚠️ পেমেন্ট মেথডটি পাওয়া যায়নি। আবার চেষ্টা করুন।",
+                reply_markup=main_menu_keyboard(user.id),
             )
             return
 
-        method = u_data["temp_data"].get("method", "Bkash")
-        number = BKASH_NUMBER if method == "Bkash" else NAGAD_NUMBER
+        try:
+            amount = float(text)
+        except ValueError:
+            await update.message.reply_text(
+                f"❌ সঠিক সংখ্যায় পরিমাণ লিখুন (যেমন: {int(pm['min'])}):",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        if amount < pm["min"] or amount > pm["max"]:
+            await update.message.reply_text(
+                f"❌ সীমা {pm['min']} {pm['unit']} থেকে {pm['max']} {pm['unit']} এর মধ্যে হতে হবে। আবার লিখুন:",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return
+
+        converted_tk = amount * pm["rate"]
         u_data["temp_data"]["amount"] = amount
+        u_data["temp_data"]["converted_tk"] = converted_tk
         u_data["state"] = "awaiting_confirm"
         save_data(db)
 
         summary_text = (
             f"🧾 *Recharge Summary*\n\n"
             f"▪️ Method: *{method}*\n"
-            f"▪️ Send To: `{number}`\n"
-            f"▪️ Amount: *{amount:.1f} ৳*\n"
-            f"▪️ Converted: *{amount:.1f} ৳*\n\n"
+            f"▪️ Send To: `{pm['address']}`\n"
+            f"▪️ Amount: *{amount} {pm['unit']}*\n"
+            f"▪️ Converted: *{converted_tk:.1f} ৳*\n\n"
             f"_Do you want to confirm this request?_"
         )
         keyboard = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton("✅ Confirm", callback_data="dep_confirm"),
-                    InlineKeyboardButton("❌ Cancel", callback_data="dep_cancel"),
+                    InlineKeyboardButton("❌ Cancel", callback_data="cancel_action"),
                 ]
             ]
         )
@@ -289,31 +466,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if state == "awaiting_confirm":
         await update.message.reply_text(
-            "⚠️ অনুগ্রহ করে ওপরের *Confirm* অথবা *Cancel* বাটনে ক্লিক করুন।",
+            "⚠️ ওপরের *Confirm* অথবা *Cancel* বাটনে ক্লিক করুন।",
             parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
         )
         return
 
     if state == "awaiting_trxid":
         trx_id = text.strip().upper()
-        # বিকাশ/নগদ TrxID ফরম্যাট যাচাই: ৮-২০ অক্ষর, ইংরেজি অক্ষর ও সংখ্যা থাকতে হবে
         if not TRX_PATTERN.match(trx_id):
             await update.message.reply_text(
-                "❌ সঠিক বিকাশ বা নগদ Transaction ID (TrxID) লিখুন (যেমন: `8A9K2L5M1N` - কমপক্ষে ৮ অক্ষরের হতে হবে এবং সংখ্যা ও অক্ষর থাকতে হবে):"
+                "❌ সঠিক Transaction ID / Order ID দিন (কমপক্ষে ৮ অক্ষরের হতে হবে এবং ইংরেজি অক্ষর ও সংখ্যা থাকতে হবে):",
+                reply_markup=cancel_reply_keyboard(),
             )
             return
 
-        # একই TrxID আগে ব্যবহৃত হয়েছে কি না চেক
         for existing in db["deposits"].values():
             if existing.get("trx_id") == trx_id and existing.get("status") in ("pending", "approved"):
                 await update.message.reply_text(
-                    "❌ এই Transaction ID (TrxID) ইতিমধ্যে ব্যবহার করা হয়েছে। আসল নতুন TrxID দিন:"
+                    "❌ এই Transaction ID ইতিমধ্যে ব্যবহার করা হয়েছে। নতুন আসল ID দিন:",
+                    reply_markup=cancel_reply_keyboard(),
                 )
                 return
 
         dep_info = u_data["temp_data"]
         amount = dep_info["amount"]
+        converted_tk = dep_info["converted_tk"]
         method = dep_info["method"]
+        pm = db["payment_methods"].get(method, {"unit": "TK"})
         dep_id = f"{uid}_{int(update.message.date.timestamp())}"
 
         db["deposits"][dep_id] = {
@@ -321,7 +501,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "name": u_data["name"],
             "username": u_data["username"],
             "method": method,
-            "amount": amount,
+            "raw_amount": f"{amount} {pm['unit']}",
+            "amount": converted_tk,
             "trx_id": trx_id,
             "status": "pending",
         }
@@ -339,7 +520,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👤 User: {u_data['name']} ({u_data['username']})\n"
             f"🆔 User ID: `{uid}`\n"
             f"💳 Method: *{method}*\n"
-            f"💰 Amount: *{amount:.1f} TK*\n"
+            f"💵 Paid: *{amount} {pm['unit']}*\n"
+            f"💰 Credit Balance: *{converted_tk:.1f} TK*\n"
             f"🔖 TrxID: `{trx_id}`"
         )
         admin_kb = InlineKeyboardMarkup(
@@ -358,12 +540,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- ৪টি মেইন মেনু বাটন + Admin Panel ---
+    # অজানা টেক্সট লিখলে মেইন মেনু দেখানো
+    await update.message.reply_text(
+        "নিচের মেনু বাটন থেকে একটি অপশন বেছে নিন:",
+        reply_markup=main_menu_keyboard(user.id),
+    )
+
+
+async def route_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, u_data: dict):
+    user = update.effective_user
+    uid = str(user.id)
+
     if text == "Buy Meta AI":
         stock = db.get("stock", 0)
         price = db.get("price", DEFAULT_PRICE)
         if stock <= 0:
-            await update.message.reply_text("⚠️ Premium Products is currently unavailable!")
+            await update.message.reply_text(
+                "⚠️ Premium Products is currently unavailable!",
+                reply_markup=main_menu_keyboard(user.id),
+            )
             return
 
         kb = InlineKeyboardMarkup(
@@ -382,19 +577,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif text == "Add Money":
-        u_data["state"] = None
-        u_data["temp_data"] = {}
-        save_data(db)
+        methods = list(db["payment_methods"].keys())
+        if not methods:
+            await update.message.reply_text(
+                "⚠️ বর্তমানে কোনো পেমেন্ট মেথড চালু নেই।",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
 
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("Bkash", callback_data="pay_method:Bkash"),
-                    InlineKeyboardButton("Nagad", callback_data="pay_method:Nagad"),
-                ]
+        # প্রতি সারিতে ২টি করে পেমেন্ট মেথড বাটন সাজানো
+        rows = []
+        for i in range(0, len(methods), 2):
+            row = [
+                InlineKeyboardButton(m, callback_data=f"pay_method:{m}")
+                for m in methods[i : i + 2]
             ]
+            rows.append(row)
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")])
+
+        await update.message.reply_text(
+            "Select Payment Method:", reply_markup=InlineKeyboardMarkup(rows)
         )
-        await update.message.reply_text("Select Payment Method:", reply_markup=kb)
 
     elif text == "Profile":
         ref_link = f"https://t.me/{context.bot.username}?start={uid}"
@@ -406,7 +609,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🛒 *Total Bought:* {u_data['purchased']} pcs\n\n"
             f"🔗 *Ref Link:* `{ref_link}`"
         )
-        await update.message.reply_text(profile_text, parse_mode="Markdown")
+        await update.message.reply_text(
+            profile_text,
+            parse_mode="Markdown",
+            reply_markup=main_menu_keyboard(user.id),
+        )
 
     elif text == "Help":
         kb = InlineKeyboardMarkup(
@@ -420,7 +627,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(
             f"ℹ️ *Help & Support*\n\n"
-            f"সাহায্যের জন্য নিচের Support Admin বাটনে ক্লিক করুন অথবা @{SUPPORT_USERNAME} এ যোগাযোগ করুন।",
+            f"যেকোনো সমস্যা বা সাহায্যের জন্য নিচের Support Admin বাটনে ক্লিক করুন অথবা @{SUPPORT_USERNAME} এ মেসেজ দিন।",
             parse_mode="Markdown",
             reply_markup=kb,
         )
@@ -435,28 +642,57 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user = query.from_user
     u_data = ensure_user(user)
-    uid = str(user.id)
 
     if data == "close_msg":
-        await query.message.delete()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    if data == "cancel_action":
+        u_data["state"] = None
+        u_data["temp_data"] = {}
+        save_data(db)
+        try:
+            await query.edit_message_text("❌ বাতিল করা হয়েছে।")
+        except Exception:
+            pass
+        await query.message.reply_text(
+            "মেইন মেনুতে ফিরে এসেছেন:",
+            reply_markup=main_menu_keyboard(user.id),
+        )
         return
 
     if data.startswith("pay_method:"):
         method = data.split(":", 1)[1]
-        number = BKASH_NUMBER if method == "Bkash" else NAGAD_NUMBER
+        pm = db["payment_methods"].get(method)
+        if not pm:
+            await query.message.reply_text("⚠️ এই মেথডটি আর সক্রিয় নেই।")
+            return
+
         u_data["temp_data"] = {"method": method}
         u_data["state"] = "awaiting_amount"
         save_data(db)
 
+        rate_info = ""
+        if pm["unit"] != "TK":
+            rate_info = f"💱 *Rate:* 1 {pm['unit']} = {pm['rate']} TK\n"
+
         msg = (
             f"📊 *Method:* {method}\n"
-            f"🏷️ *Send To:* `{number}`\n\n"
+            f"🏷️ *Send To:* `{pm['address']}`\n"
+            f"{rate_info}\n"
             f"*Deposit Limit:*\n"
-            f"🔸 MIN - {MIN_DEPOSIT} TK\n"
-            f"🔸 MAX - {MAX_DEPOSIT} TK\n\n"
-            f"💵 *Enter Amount (BDT):*"
+            f"🔸 MIN - {pm['min']} {pm['unit']}\n"
+            f"🔸 MAX - {pm['max']} {pm['unit']}\n\n"
+            f"💵 *Enter Amount ({pm['unit']}):*"
         )
-        await query.message.reply_text(msg, parse_mode="Markdown")
+        await query.message.reply_text(
+            msg,
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
+        )
 
     elif data == "dep_confirm":
         if u_data.get("state") != "awaiting_confirm":
@@ -464,14 +700,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         u_data["state"] = "awaiting_trxid"
         save_data(db)
         await query.message.reply_text(
-            "✉️ *Please enter your Transaction ID (TrxID):*", parse_mode="Markdown"
+            "✉️ *Please enter your Transaction ID (TrxID / Order ID):*",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
         )
-
-    elif data == "dep_cancel":
-        u_data["state"] = None
-        u_data["temp_data"] = {}
-        save_data(db)
-        await query.edit_message_text("❌ ডিপোজিট রিকুয়েস্ট বাতিল করা হয়েছে।")
 
     elif data == "buy_meta_1":
         stock = db.get("stock", 0)
@@ -490,15 +722,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db["stock"] = stock - 1
         save_data(db)
         await query.message.reply_text(
-            f"✅ ১ পিস Meta AI কেনা সফল হয়েছে! অবশিষ্ট ব্যালেন্স: {u_data['balance']:.1f} Tk।"
+            f"✅ ১ পিস Meta AI কেনা সফল হয়েছে! অবশিষ্ট ব্যালেন্স: {u_data['balance']:.1f} Tk।",
+            reply_markup=main_menu_keyboard(user.id),
         )
 
-    # --- অ্যাডমিন প্যানেল অ্যাকশনসমূহ ---
+    # --- অ্যাডমিন প্যানেল বাটনসমূহ ---
     elif data in (
         "adm_add_stock",
         "adm_set_stock",
         "adm_set_price",
         "adm_balance",
+        "adm_add_pm",
+        "adm_del_pm",
         "adm_stats",
         "adm_broadcast",
     ):
@@ -509,17 +744,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data == "adm_add_stock":
             u_data["state"] = "adm_add_stock"
             save_data(db)
-            await query.message.reply_text("➕ কত পিস Meta AI যুক্ত করতে চান তা সংখ্যায় লিখুন (যেমন: 1000):")
+            await query.message.reply_text(
+                "➕ কত পিস Meta AI যুক্ত করতে চান তা সংখ্যায় লিখুন (যেমন: 1000):",
+                reply_markup=cancel_reply_keyboard(),
+            )
 
         elif data == "adm_set_stock":
             u_data["state"] = "adm_set_stock"
             save_data(db)
-            await query.message.reply_text("📦 নতুন মোট স্টক সংখ্যা লিখুন (যেমন: 500):")
+            await query.message.reply_text(
+                "📦 নতুন মোট স্টক সংখ্যা লিখুন (যেমন: 500):",
+                reply_markup=cancel_reply_keyboard(),
+            )
 
         elif data == "adm_set_price":
             u_data["state"] = "adm_set_price"
             save_data(db)
-            await query.message.reply_text("💲 প্রতি পিস Meta AI-এর নতুন দাম লিখুন (যেমন: 1.0):")
+            await query.message.reply_text(
+                "💲 প্রতি পিস Meta AI-এর নতুন দাম লিখুন (যেমন: 1.0):",
+                reply_markup=cancel_reply_keyboard(),
+            )
 
         elif data == "adm_balance":
             u_data["state"] = "adm_balance_input"
@@ -527,6 +771,32 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(
                 "💰 লিখুন: `UserID Amount`\nবাড়াতে: `7344393436 100`\nকমাতে: `7344393436 -50`",
                 parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+
+        elif data == "adm_add_pm":
+            u_data["state"] = "adm_pm_name"
+            u_data["temp_data"] = {}
+            save_data(db)
+            await query.message.reply_text(
+                "💳 নতুন পেমেন্ট মেথডের নাম লিখুন (যেমন: `Binance Pay` বা `USDT (TRC20)`):",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+
+        elif data == "adm_del_pm":
+            methods = list(db["payment_methods"].keys())
+            if not methods:
+                await query.message.reply_text("⚠️ ডিলিট করার মতো কোনো মেথড নেই।")
+                return
+            rows = [
+                [InlineKeyboardButton(f"🗑️ {m}", callback_data=f"del_pm_do:{m}")]
+                for m in methods
+            ]
+            rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")])
+            await query.message.reply_text(
+                "কোন পেমেন্ট মেথডটি ডিলিট করতে চান সিলেক্ট করুন:",
+                reply_markup=InlineKeyboardMarkup(rows),
             )
 
         elif data == "adm_stats":
@@ -543,7 +813,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "adm_broadcast":
             u_data["state"] = "adm_broadcast"
             save_data(db)
-            await query.message.reply_text("📢 সব ইউজারকে পাঠানোর জন্য মেসেজটি লিখুন:")
+            await query.message.reply_text(
+                "📢 সব ইউজারকে পাঠানোর জন্য মেসেজটি লিখুন:",
+                reply_markup=cancel_reply_keyboard(),
+            )
+
+    elif data.startswith("del_pm_do:"):
+        if user.id != ADMIN_ID:
+            return
+        pm_name = data.split(":", 1)[1]
+        if pm_name in db["payment_methods"]:
+            del db["payment_methods"][pm_name]
+            save_data(db)
+            await query.edit_message_text(f"✅ পেমেন্ট মেথড *{pm_name}* ডিলিট করা হয়েছে।", parse_mode="Markdown")
+        else:
+            await query.edit_message_text("⚠️ মেথডটি পাওয়া যায়নি।")
 
     # --- ডিপোজিট Approve / Reject ---
     elif data.startswith("adm_app:") or data.startswith("adm_rej:"):
