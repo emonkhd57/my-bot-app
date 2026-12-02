@@ -22,8 +22,8 @@ from telegram.ext import (
 # --- কনফিগারেশন (Render Environment Variables থেকে নেওয়া হবে) ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "123456789"))
-BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "01XXXXXXXXX")
-NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "01XXXXXXXXX")
+BKASH_NUMBER = os.environ.get("BKASH_NUMBER", "01939404216")
+NAGAD_NUMBER = os.environ.get("NAGAD_NUMBER", "01939404216")
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "help100k").lstrip("@")
 
 MIN_DEPOSIT = 100.0
