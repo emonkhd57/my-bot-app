@@ -93,7 +93,6 @@ def load_data():
 
     base = default_state()
     data.setdefault("users", {})
-    # পুরনো 'stock' ফিল্ড থাকলে সেটিকে number_stock-এ মাইগ্রেট করা
     if "number_stock" not in data:
         data["number_stock"] = int(data.get("stock", 0) or 0)
     data.setdefault("real_items", [])
@@ -167,13 +166,18 @@ def admin_panel_keyboard():
             ],
             [
                 InlineKeyboardButton("💰 Add/Cut Balance", callback_data="adm_balance"),
+                InlineKeyboardButton("📥 Deposit Requests", callback_data="adm_dep_reqs"),
+            ],
+            [
+                InlineKeyboardButton("📉 Set Min Deposit", callback_data="adm_min_dep_menu"),
+                InlineKeyboardButton("👤 User Details", callback_data="adm_user_lookup"),
+            ],
+            [
                 InlineKeyboardButton("💳 Add Pay Method", callback_data="adm_add_pm"),
-            ],
-            [
                 InlineKeyboardButton("🗑️ Del Pay Method", callback_data="adm_del_pm"),
-                InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
             ],
             [
+                InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
                 InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast"),
             ],
         ]
@@ -253,6 +257,58 @@ def build_purchased_excel(items: list, buyer_uid: str) -> io.BytesIO:
     return buf
 
 
+def format_user_details(query_str: str) -> str:
+    clean = query_str.strip()
+    target_uid = None
+    target_u = None
+
+    # সরাসরি User ID দিয়ে খোঁজা
+    if clean in db["users"]:
+        target_uid = clean
+        target_u = db["users"][clean]
+    else:
+        # @username বা username দিয়ে খোঁজা
+        uname_lookup = clean.lower()
+        if not uname_lookup.startswith("@"):
+            uname_lookup = "@" + uname_lookup
+        for uid_k, u_val in db["users"].items():
+            u_name = str(u_val.get("username", "")).lower()
+            if u_name == uname_lookup:
+                target_uid = uid_k
+                target_u = u_val
+                break
+
+    if not target_u or not target_uid:
+        return "❌ এই ইউজারনেম বা User ID পাওয়া যায়নি। সঠিক `@username` অথবা User ID লিখুন:"
+
+    approved_total = 0.0
+    approved_count = 0
+    pending_total = 0.0
+    pending_count = 0
+
+    for dep in db.get("deposits", {}).values():
+        if str(dep.get("uid")) == str(target_uid):
+            amt = float(dep.get("amount", 0.0) or 0.0)
+            st = dep.get("status")
+            if st == "approved":
+                approved_total += amt
+                approved_count += 1
+            elif st == "pending":
+                pending_total += amt
+                pending_count += 1
+
+    return (
+        f"👤 *User Details*\n\n"
+        f"▪️ *Name:* {target_u.get('name', 'User')}\n"
+        f"▪️ *Username:* {target_u.get('username', 'None')}\n"
+        f"▪️ *User ID:* `{target_uid}`\n"
+        f"💰 *Current Balance:* *{float(target_u.get('balance', 0.0)):.1f} Tk*\n"
+        f"🛒 *Total Bought:* *{int(target_u.get('purchased', 0))} pcs*\n"
+        f"📥 *Approved Deposit:* *{approved_total:.1f} Tk* ({approved_count} বার)\n"
+        f"⏳ *Pending Deposit:* *{pending_total:.1f} Tk* ({pending_count} টি)"
+    )
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     u_data = ensure_user(user)
@@ -276,12 +332,14 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     num_cnt = int(db.get("number_stock", 0) or 0)
     real_cnt = len(db.get("real_items", []))
     total_cnt = num_cnt + real_cnt
+    pending_deps = sum(1 for d in db.get("deposits", {}).values() if d.get("status") == "pending")
     methods_list = ", ".join(db["payment_methods"].keys()) or "None"
 
     await update.message.reply_text(
         f"🛠️ *Admin Control Panel*\n\n"
         f"📦 Total Stock: *{total_cnt} pcs* (Real: {real_cnt} | Number: {num_cnt})\n"
         f"💲 Current Price: *{db['price']:.1f} Tk/pcs*\n"
+        f"📥 Pending Deposits: *{pending_deps}*\n"
         f"💳 Payment Methods: *{methods_list}*\n"
         f"👥 Total Users: *{len(db['users'])}*",
         parse_mode="Markdown",
@@ -324,7 +382,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        # প্রথম সারিতে হেডার থাকলে (যেমন 'Account' বা 'Meta AI') তা বাদ দেওয়া
         first_cell = str(parsed_rows[0][0]).strip().lower()
         if len(parsed_rows) > 1 and first_cell in ("account", "accounts", "meta ai", "number", "data", "id"):
             parsed_rows = parsed_rows[1:]
@@ -476,6 +533,58 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_data(db)
             await update.message.reply_text(
                 f"✅ নতুন দাম সেট করা হয়েছে: *{db['price']:.1f} Tk* প্রতি পিস",
+                parse_mode="Markdown",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
+
+        if state == "adm_set_min_dep":
+            pm_name = u_data["temp_data"].get("min_dep_method")
+            pm = db["payment_methods"].get(pm_name)
+            if not pm:
+                u_data["state"] = None
+                u_data["temp_data"] = {}
+                save_data(db)
+                await update.message.reply_text(
+                    "⚠️ পেমেন্ট মেথডটি পাওয়া যায়নি।",
+                    reply_markup=main_menu_keyboard(user.id),
+                )
+                return
+            try:
+                new_min = float(text)
+                if new_min <= 0 or new_min > float(pm.get("max", 10000.0)):
+                    raise ValueError
+            except ValueError:
+                await update.message.reply_text(
+                    f"❌ সঠিক মিনিমাম সংখ্যা লিখুন (Max সীমা {pm.get('max', 10000.0)} {pm.get('unit', 'TK')} এর কম হতে হবে):",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+
+            pm["min"] = new_min
+            u_data["state"] = None
+            u_data["temp_data"] = {}
+            save_data(db)
+            await update.message.reply_text(
+                f"✅ *{pm_name}* মেথডের মিনিমাম ডিপোজিট *{new_min} {pm.get('unit', 'TK')}* সেট করা হয়েছে!",
+                parse_mode="Markdown",
+                reply_markup=main_menu_keyboard(user.id),
+            )
+            return
+
+        if state == "adm_lookup_user":
+            info_text = format_user_details(text)
+            if info_text.startswith("❌"):
+                await update.message.reply_text(
+                    info_text,
+                    parse_mode="Markdown",
+                    reply_markup=cancel_reply_keyboard(),
+                )
+                return
+            u_data["state"] = None
+            save_data(db)
+            await update.message.reply_text(
+                info_text,
                 parse_mode="Markdown",
                 reply_markup=main_menu_keyboard(user.id),
             )
@@ -664,7 +773,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        # Real items থেকে নেওয়া ও Number stock থেকে নেওয়া
         real_list = db.get("real_items", [])
         taken_real = []
         if len(real_list) > 0:
@@ -1061,6 +1169,99 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_data(db)
         await query.message.reply_text(
             f"✂️ Number Stock থেকে কয়টি কাট করতে চান তা সংখ্যায় লিখুন (বর্তমান Number Stock: *{db.get('number_stock', 0)} pcs*):",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
+        )
+
+    # --- নতুন অ্যাডমিন বাটনসমূহ: Deposit Requests, Set Min Deposit, User Details ---
+    elif data == "adm_dep_reqs":
+        if user.id != ADMIN_ID:
+            await query.answer("শুধুমাত্র অ্যাডমিন ব্যবহার করতে পারবেন।", show_alert=True)
+            return
+
+        deps = list(db.get("deposits", {}).items())
+        total_cnt = len(deps)
+        pending_list = [(did, d) for did, d in deps if d.get("status") == "pending"]
+        approved_cnt = sum(1 for _, d in deps if d.get("status") == "approved")
+        rejected_cnt = sum(1 for _, d in deps if d.get("status") == "rejected")
+
+        header = (
+            f"📥 *Deposit Requests Summary*\n\n"
+            f"📊 Total Requests: *{total_cnt}*\n"
+            f"⏳ Pending: *{len(pending_list)}*\n"
+            f"✅ Approved: *{approved_cnt}*\n"
+            f"❌ Rejected: *{rejected_cnt}*"
+        )
+        await query.message.reply_text(header, parse_mode="Markdown")
+
+        for did, d in pending_list[-10:]:
+            req_text = (
+                f"⏳ *Pending Deposit*\n"
+                f"👤 {d.get('name')} ({d.get('username')}) | ID: `{d.get('uid')}`\n"
+                f"💳 Method: *{d.get('method')}* | Amount: *{float(d.get('amount', 0)):.1f} TK*\n"
+                f"🔖 TrxID: `{d.get('trx_id')}`"
+            )
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Approve", callback_data=f"adm_app:{did}"),
+                        InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej:{did}"),
+                    ]
+                ]
+            )
+            await query.message.reply_text(req_text, parse_mode="Markdown", reply_markup=kb)
+
+    elif data == "adm_min_dep_menu":
+        if user.id != ADMIN_ID:
+            await query.answer("শুধুমাত্র অ্যাডমিন ব্যবহার করতে পারবেন।", show_alert=True)
+            return
+
+        methods = list(db.get("payment_methods", {}).items())
+        if not methods:
+            await query.message.reply_text("⚠️ কোনো পেমেন্ট মেথড পাওয়া যায়নি।")
+            return
+
+        rows = []
+        for m_name, m_info in methods:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{m_name} (Min: {m_info.get('min', 100)} {m_info.get('unit', 'TK')})",
+                        callback_data=f"pick_min_dep:{m_name}",
+                    )
+                ]
+            )
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")])
+        await query.message.reply_text(
+            "📉 কোন পেমেন্ট মেথডের মিনিমাম ডিপোজিট সেট করতে চান বেছে নিন:",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    elif data.startswith("pick_min_dep:"):
+        if user.id != ADMIN_ID:
+            return
+        m_name = data.split(":", 1)[1]
+        pm = db["payment_methods"].get(m_name)
+        if not pm:
+            await query.message.reply_text("⚠️ মেথডটি পাওয়া যায়নি।")
+            return
+        u_data["state"] = "adm_set_min_dep"
+        u_data["temp_data"] = {"min_dep_method": m_name}
+        save_data(db)
+        await query.message.reply_text(
+            f"📉 *{m_name}*-এর নতুন মিনিমাম ডিপোজিট ({pm.get('unit', 'TK')}) লিখুন (বর্তমান Min: *{pm.get('min', 100)}*):",
+            parse_mode="Markdown",
+            reply_markup=cancel_reply_keyboard(),
+        )
+
+    elif data == "adm_user_lookup":
+        if user.id != ADMIN_ID:
+            await query.answer("শুধুমাত্র অ্যাডমিন ব্যবহার করতে পারবেন।", show_alert=True)
+            return
+        u_data["state"] = "adm_lookup_user"
+        save_data(db)
+        await query.message.reply_text(
+            "👤 যে ইউজারের ডিটেইলস দেখতে চান তার `@username` অথবা User ID লিখুন:",
             parse_mode="Markdown",
             reply_markup=cancel_reply_keyboard(),
         )
